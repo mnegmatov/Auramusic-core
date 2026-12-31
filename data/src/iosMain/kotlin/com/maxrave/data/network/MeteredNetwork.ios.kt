@@ -21,6 +21,9 @@
 
 package com.maxrave.data.network
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import platform.Network.nw_path_get_status
 import platform.Network.nw_path_is_constrained
 import platform.Network.nw_path_is_expensive
@@ -35,12 +38,15 @@ import kotlin.concurrent.Volatile
 private object MeteredPath {
     @Volatile
     var metered = false
+    private val _online = MutableStateFlow(true)
+    val online: StateFlow<Boolean> = _online.asStateFlow()
     private val monitor = nw_path_monitor_create()
 
     init {
         nw_path_monitor_set_update_handler(monitor) { path ->
-            metered = path != null && nw_path_get_status(path) == nw_path_status_satisfied &&
-                (nw_path_is_expensive(path) || nw_path_is_constrained(path))
+            val satisfied = path != null && nw_path_get_status(path) == nw_path_status_satisfied
+            _online.value = satisfied
+            metered = satisfied && (nw_path_is_expensive(path) || nw_path_is_constrained(path))
         }
         nw_path_monitor_set_queue(monitor, dispatch_get_main_queue())
         nw_path_monitor_start(monitor)
@@ -48,3 +54,7 @@ private object MeteredPath {
 }
 
 actual fun isOnMeteredNetwork(): Boolean = MeteredPath.metered
+
+internal val iosNetworkOnline: StateFlow<Boolean> get() = MeteredPath.online
+
+internal fun isIosNetworkOnline(): Boolean = MeteredPath.online.value

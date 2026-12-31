@@ -238,21 +238,24 @@ internal class IosAudioCache(
                     if (!fileSystem().exists(partial)) NSFileManager.defaultManager.createFileAtPath(partial.toString(), null, null)
                     entry.filled = fileSystem().metadataOrNull(partial)?.size ?: 0L
                     if (entry.filled == 0L) entry.itag = itagOfUrl(entry.url)
-                    while (isActive) {
-                        if (entry.contentLength in 0..entry.filled) break
-                        val (data, total) = fetchRange(entry.url, entry.filled, entry.filled + CHUNK - 1)
-                        if (total != null) entry.contentLength = total
-                        if (data.length.toLong() == 0L) break
-                        val handle = NSFileHandle.fileHandleForWritingAtPath(partial.toString()) ?: error("Cannot open cache file")
-                        try {
+                    val handle = NSFileHandle.fileHandleForWritingAtPath(partial.toString()) ?: error("Cannot open cache file")
+                    try {
+                        while (isActive) {
+                            if (entry.contentLength in 0..entry.filled) break
+                            val (data, total) = fetchRange(entry.url, entry.filled, entry.filled + CHUNK - 1)
+                            if (total != null) entry.contentLength = total
+                            if (data.length.toLong() == 0L) break
                             handle.seekToOffset(entry.filled.toULong(), null)
                             if (!handle.writeData(data, null)) error("Cannot write cache file")
-                        } finally {
-                            handle.closeAndReturnError(null)
+                            // The first chunk holds the moov; flush and repair it before the loader may serve it.
+                            if (entry.filled == 0L) {
+                                handle.synchronizeFile()
+                                repairFragmentedDurations(partial)
+                            }
+                            entry.filled += data.length.toLong()
                         }
-                        // The first chunk holds the moov; repair it before the loader may serve it.
-                        if (entry.filled == 0L) repairFragmentedDurations(partial)
-                        entry.filled += data.length.toLong()
+                    } finally {
+                        handle.closeAndReturnError(null)
                     }
                     if (entry.contentLength > 0 && entry.filled >= entry.contentLength) {
                         val complete = directory / (key(videoId) + COMPLETE)

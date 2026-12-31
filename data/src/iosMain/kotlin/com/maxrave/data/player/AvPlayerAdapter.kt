@@ -38,7 +38,10 @@ import com.maxrave.data.player.engine.FileByteSource
 import com.maxrave.data.player.engine.HeardLevels
 import com.maxrave.domain.data.player.*
 import com.maxrave.domain.extension.isVideo
+import com.maxrave.data.network.iosNetworkOnline
+import com.maxrave.data.network.isIosNetworkOnline
 import com.maxrave.data.network.isOnMeteredNetwork
+import com.maxrave.ktorext.network.AppNetwork
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.NetworkPrefs
 import com.maxrave.domain.mediaservice.automix.BeatLock
@@ -128,6 +131,8 @@ class AvPlayerAdapter internal constructor(
     private var released = false
     private var lastPlaying = false
     private var resumeAfterInterruption = false
+    private var auraEfficiencyEnabled = false
+    private var pausedForOffline = false
     // Set once the session is active, cleared when iOS takes it away: activating it again on every
     // play blocks the main thread inside AVAudioSession for nothing.
     private var audioSessionActive = false
@@ -202,6 +207,20 @@ class AvPlayerAdapter internal constructor(
         scope.launch { dataStore.crossfadeDjMode.collect { djCrossfadeEnabled = it == DataStoreManager.TRUE } }
         scope.launch { dataStore.crossfadeSkipAlbum.collect { skipCrossfadeInAlbum = it == DataStoreManager.TRUE } }
         scope.launch { dataStore.skipSilent.collect { skipSilenceEnabled = it == DataStoreManager.TRUE } }
+        scope.launch { dataStore.getString("aura_efficiency").collect { auraEfficiencyEnabled = it == DataStoreManager.TRUE } }
+        scope.launch {
+            var wasOnline = isIosNetworkOnline()
+            iosNetworkOnline.collect { online ->
+                if (online && !wasOnline && pausedForOffline && !released) {
+                    pausedForOffline = false
+                    playWhenReady = true
+                    if (backend == Backend.NONE && loadJob?.isActive != true) {
+                        load(currentPosition.coerceAtLeast(0L))
+                    }
+                }
+                wasOnline = online
+            }
+        }
         scope.launch {
             RemoteOutputs.active.collectLatest { renderer ->
                 when {
@@ -359,6 +378,10 @@ class AvPlayerAdapter internal constructor(
      */
     private fun failOrRetry(message: String) {
         val videoId = currentMediaItem?.mediaId
+        if (videoId != null && (!isIosNetworkOnline() || AppNetwork.current.offlineOnly) && !isAvailableOffline(videoId)) {
+            handleOfflineUnavailable()
+            return
+        }
         if (videoId != null) {
             if (retryVideoId != videoId) {
                 retryVideoId = videoId
@@ -604,6 +627,36 @@ class AvPlayerAdapter internal constructor(
         videoMediaId = null
     }
 
+    private fun isAvailableOffline(id: String): Boolean =
+        downloadedAudio(id) != null || cache.completeFile(id) != null || IosVideoDownloads.localUrl(id) != null
+
+    private fun nextOfflineIndexOrNull(): Int? {
+        val currentOrderPos = order.indexOf(index)
+        if (currentOrderPos < 0) return null
+        val forward = ((currentOrderPos + 1) until order.size).map { order[it] }
+        val wrapped = if (repeatMode == PlayerConstants.REPEAT_MODE_ALL) (0 until currentOrderPos).map { order[it] } else emptyList()
+        return (forward + wrapped).firstOrNull { idx ->
+            idx != index && items.getOrNull(idx)?.mediaId?.let(::isAvailableOffline) == true
+        }
+    }
+
+    private fun handleOfflineUnavailable() {
+        val nextOffline = nextOfflineIndexOrNull()
+        if (nextOffline != null) {
+            pausedForOffline = false
+            Logger.i(TAG, "Offline: skipping unavailable track to cached/downloaded index $nextOffline")
+            select(nextOffline, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+            return
+        }
+        pausedForOffline = true
+        internalPlayWhenReady = false
+        engineDecks.forEach { it.playing = false }
+        host.pause()
+        videoPlayer.pause()
+        setLoading(false)
+        setState(PlayerConstants.STATE_IDLE)
+    }
+
     private fun load(position: Long = 0) {
         if (remoteActive) {
             remoteLoad(position)
@@ -614,6 +667,11 @@ class AvPlayerAdapter internal constructor(
         val request = ++generation
         pendingSeekPosition = position.coerceAtLeast(0)
         val media = currentMediaItem ?: return
+        if ((!isIosNetworkOnline() || AppNetwork.current.offlineOnly) && !isAvailableOffline(media.mediaId)) {
+            handleOfflineUnavailable()
+            return
+        }
+        pausedForOffline = false
         val wantsVideo = watchVideoEnabled && media.isVideo()
         currentDeck.stop()
         // Idle until the track is ready: a running engine renders silence for nothing.
@@ -659,6 +717,7 @@ class AvPlayerAdapter internal constructor(
      * happens only once one of them is on and asks, and at most every [ANALYSIS_RETRY_MS] per track.
      */
     private fun requestAnalysis(id: String) {
+        if ((auraEfficiencyEnabled || NSProcessInfo.processInfo.lowPowerModeEnabled) && !skipSilenceEnabled && !djCrossfadeEnabled) return
         if (analysisAskedAt[id]?.let { it.elapsedNow().inWholeMilliseconds < ANALYSIS_RETRY_MS } == true) return
         analysisAskedAt[id] = TimeSource.Monotonic.markNow()
         scope.launch(Dispatchers.Default) { cache.analysis(id, downloadedAudio(id)) }
@@ -1235,6 +1294,7 @@ class AvPlayerAdapter internal constructor(
     override fun pause() {
         // Paused by the user while something else has the sound, as "Pause" said to Siri is: it stays paused after that.
         resumeAfterInterruption = false
+        pausedForOffline = false
         playWhenReady = false
         // The sleep timer expects its attenuation to clear only after playback has paused.
         mutate { sleepFadeFactor = 1f }
@@ -1242,6 +1302,7 @@ class AvPlayerAdapter internal constructor(
     override fun stop() = mutate {
         abortCrossfade()
         resumeAfterInterruption = false
+        pausedForOffline = false
         playWhenReady = false; loadJob?.cancel(); generation++; pendingSeekPosition = 0
         currentDeck.stop(); stopVideo(); backend = Backend.NONE
         setLoading(false); setState(PlayerConstants.STATE_IDLE)

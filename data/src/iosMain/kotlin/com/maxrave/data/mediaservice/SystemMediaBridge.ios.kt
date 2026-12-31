@@ -75,8 +75,15 @@ private class IosSystemMediaBridge : SystemMediaBridge {
             commands.skipForwardCommand.enabled = false
             commands.skipBackwardCommand.enabled = false
             // The favourite button beside the controls (iOS 17.1+), mirroring the app's like.
-            commands.likeCommand.localizedTitle = "Favorite"
-            commands.likeCommand.localizedShortTitle = "Favorite"
+            val preferredLang = (NSLocale.preferredLanguages.firstOrNull() as? String)?.lowercase().orEmpty()
+            val favoriteTitle =
+                if (preferredLang.startsWith("ru")) {
+                    "Избранное"
+                } else {
+                    NSBundle.mainBundle.localizedStringForKey("Favorite", value = "Favorite", table = null)
+                }
+            commands.likeCommand.localizedTitle = favoriteTitle
+            commands.likeCommand.localizedShortTitle = favoriteTitle
             commands.likeCommand.enabled = true
             bind(commands.likeCommand) { listener.onLike() }
             bind(commands.changePlaybackPositionCommand) {
