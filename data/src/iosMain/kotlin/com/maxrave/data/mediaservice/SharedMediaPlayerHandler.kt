@@ -15,6 +15,7 @@
  *
  * Violations will be reported, including DMCA takedown notices to the
  * hosting service or app store.
+ * Modified for AURA Music, 2026-12-31.
  */
 
 package com.maxrave.data.mediaservice
@@ -230,16 +231,6 @@ class SharedMediaPlayerHandler(
 
     override val player: MediaPlayerInterface = getKoin().get()
 
-    @Volatile
-    private var discordRPC: RichPresenceClient? = null
-
-    /**
-     * Built here rather than injected: it needs nothing this handler does not already hold, and
-     * threading it through [createMediaServiceHandler] would mean changing that expect signature
-     * and all three actuals for one dependency.
-     */
-    // Once a play counts as listened, the song's audio analysis goes to the lyrics server too.
-    private val scrobbler = Scrobbler(dataStoreManager) { videoId -> songRepository.contributeAudioAnalysis(videoId) }
     override var onUpdateNotification: (List<GenericCommandButton>) -> Unit = {}
     override var showToast: (ToastType) -> Unit = {}
     override var pushPlayerError: (PlayerError) -> Unit = {}
@@ -371,30 +362,6 @@ class SharedMediaPlayerHandler(
 
     private var getDataOfNowPlayingTrackStateJob: Job? = null
 
-    // Discord Rich Presence is pushed event-driven (song change, resume, seek, speed) instead of on
-    // the 100ms progress tick: the gateway only tolerates a few presence updates per minute, so the
-    // old 10Hz spam kept disconnecting the socket and froze presence on the previous song (#2236).
-    // Ordering uses a monotonic sequence (rpcEventSeq), NOT wall-clock time, since the wall clock can
-    // step backward (NTP/manual) and would otherwise freeze presence. Snapshots are written with a
-    // compare-and-keep-newest update (never overwriting a newer `seq` with an older one, regardless of
-    // suspend-resume interleaving) and conflated through a single sender (rpcSenderJob), which drops
-    // any snapshot older than the last one it handled and drops snapshots while playback isn't active
-    // (per controlState.isPlaying) so a stale in-flight send can't resurrect presence after pause/close.
-    private val rpcEventSeq = atomic(0L)
-
-    private data class RpcSnapshot(
-        val song: SongEntity,
-        val progressMs: Long,
-        val durationMs: Long,
-        val speed: Float,
-        val seq: Long,
-    )
-
-    private val rpcSnapshotFlow = MutableStateFlow<RpcSnapshot?>(null)
-
-    @Volatile
-    private var rpcSenderJob: Job? = null
-
     private val json =
         Json {
             ignoreUnknownKeys = true
@@ -413,7 +380,12 @@ class SharedMediaPlayerHandler(
         }
 
     //
+    private var efficiency = false
+
     init {
+        coroutineScope.launch {
+            dataStoreManager.getString("aura_efficiency").distinctUntilChanged().collect { efficiency = it == TRUE }
+        }
         player.addListener(this)
         observeOfflineOnly()
         coroutineScope.launch {
@@ -633,92 +605,13 @@ class SharedMediaPlayerHandler(
                                 2f.pow(pair.second.toFloat() / 12),
                             )
                         Logger.w(TAG, "Playback current speed: ${player.playbackParameters.speed}, Pitch: ${player.playbackParameters.pitch}")
-                        // A speed change shifts the RPC start/end timestamps (Discord renders the bar
-                        // from timestamps client-side), so refresh presence while actively playing.
-                        if (player.isPlaying) {
-                            nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
-                        }
                     }
-                }
-            val discordRPCEnabledJob =
-                launch {
-                    // Run Rich Presence only when enabled AND logged in; a client built with a blank
-                    // token loops reconnect forever (issue #2157). Combining both flows also tears
-                    // the RPC down as soon as the user logs out.
-                    combine(
-                        dataStoreManager.richPresenceEnabled,
-                        discordRepository.loggedIn,
-                    ) { enabled, loggedIn ->
-                        enabled == TRUE && loggedIn
-                    }.distinctUntilChanged()
-                        .collectLatest { shouldRun ->
-                            if (shouldRun) {
-                                // Both branches below are independently idempotent: a toggle
-                                // on→off→on race must not skip (re)creating whichever of
-                                // discordRPC/rpcSenderJob dropped out (#Fix 6).
-                                if (discordRPC == null) {
-                                    discordRPC = createRichPresenceClient(discordRepository)
-                                }
-                                if (rpcSenderJob?.isActive != true) {
-                                    // One sender for the whole RPC lifetime: collectLatest cancels an
-                                    // in-flight send (socket spin-wait or artwork HTTP) the moment a
-                                    // newer snapshot arrives, giving both ordering and latest-wins.
-                                    rpcSenderJob =
-                                        coroutineScope.launch(Dispatchers.IO) {
-                                            var lastHandledSeq = 0L
-                                            rpcSnapshotFlow.filterNotNull().collectLatest { snap ->
-                                                if (snap.seq < lastHandledSeq) return@collectLatest
-                                                lastHandledSeq = snap.seq
-                                                // Drop it if playback stopped meanwhile — e.g. a
-                                                // seek's updateDiscordRpc() suspends at
-                                                // playbackSpeed.first() and its snapshot lands here
-                                                // after onIsPlayingChanged(false) already closed the
-                                                // RPC (Fix 1). controlState.value is a safe field
-                                                // read from Dispatchers.IO, unlike player.isPlaying.
-                                                if (!controlState.value.isPlaying) return@collectLatest
-                                                discordRPC
-                                                    ?.updateSong(snap.progressMs, snap.durationMs, snap.speed, snap.song)
-                                                    ?.onFailure {
-                                                        if (it !is CancellationException) {
-                                                            Logger.e(
-                                                                TAG,
-                                                                "Discord RPC update failed: ${it.message}",
-                                                            )
-                                                        }
-                                                    }
-                                            }
-                                        }
-                                    nowPlayingState.value.songEntity?.let { song ->
-                                        updateDiscordRpc(song)
-                                    }
-                                }
-                            } else {
-                                // NonCancellable: this cleanup must run to completion even if a newer
-                                // upstream emission cancels this collectLatest action mid-flight,
-                                // otherwise the next `shouldRun` pass could see a half-torn-down state
-                                // (Fix 6).
-                                withContext(NonCancellable) {
-                                    rpcSenderJob?.cancel()
-                                    rpcSenderJob = null
-                                    if (discordRPC?.isRpcRunning() == true) {
-                                        discordRPC?.closeRPC()
-                                    }
-                                    discordRPC = null
-                                    // Drop any retained snapshot so a relaunched sender (fresh
-                                    // lastHandledSeq = 0) can't replay a stale update to the freshly
-                                    // created socket on an off→on toggle (Fix B). rpcEventSeq itself is
-                                    // NOT reset — it must stay monotonic across toggles.
-                                    rpcSnapshotFlow.value = null
-                                }
-                            }
-                        }
                 }
             controlStateJob.join()
             sponsorBlockCategoriesJob.join()
             skipSegmentsJob.join()
             playbackJob.join()
             playbackSpeedPitchJob.join()
-            discordRPCEnabledJob.join()
         }
     }
 
@@ -807,10 +700,6 @@ class SharedMediaPlayerHandler(
                     }
                     // Genres for Analytics and the Info sheet, asked once per song (database 34).
                     songRepository.requestGenres(song.videoId, song.genres)
-                    updateDiscordRpc(song)
-                    // Launched separately: "now playing" is a network round trip, and this job
-                    // still has the rest of the track state to publish.
-                    coroutineScope.launch { scrobbler.onTrackStarted(song) }
 
                     updateMacOSSystemNowPlayingInfo(song)
                 }
@@ -1027,11 +916,6 @@ class SharedMediaPlayerHandler(
         } else if (position > player.duration) {
             player.seekToNext()
         }
-        // SponsorBlock skip moves the position without going through onPlayerEvent; refresh presence
-        // so Discord's client-side rendered progress bar reflects the new timestamps.
-        if (controlState.value.isPlaying) {
-            nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
-        }
     }
 
     private fun updateNotification() {
@@ -1087,7 +971,11 @@ class SharedMediaPlayerHandler(
                 val tickIntervalMs = 50L
                 var sinceLastPositionSaveMs = 0L
                 while (true) {
-                    val intervalMs = if (AppOnScreen.onScreen.value) tickIntervalMs else OFF_SCREEN_TICK_MS
+                    val intervalMs = when {
+                        !AppOnScreen.onScreen.value -> OFF_SCREEN_TICK_MS
+                        efficiency -> 100L
+                        else -> tickIntervalMs
+                    }
                     delay(intervalMs.milliseconds)
                     longTrackResume.onTick()
                     heardTrack.onTick()
@@ -1098,10 +986,6 @@ class SharedMediaPlayerHandler(
                         sinceLastPositionSaveMs = 0
                         mayBeSaveRecentPosition()
                         if (player.isPlaying) saveLongTrackPosition()
-                        // Riding the existing 5s tick instead of adding one: the scrobble point is
-                        // half the track or four minutes, so five seconds of granularity is plenty
-                        // and the 100ms loop stays as cheap as it was.
-                        scrobbler.onProgress(player.currentPosition, player.isPlaying)
                     }
                 }
             }
@@ -1158,18 +1042,10 @@ class SharedMediaPlayerHandler(
 
             PlayerEvent.Backward -> {
                 player.seekBack()
-                // A seek moves the position and Discord renders the progress bar client-side from the
-                // start/end timestamps (no periodic push), so refresh presence while playing.
-                if (player.isPlaying) {
-                    nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
-                }
             }
 
             PlayerEvent.Forward -> {
                 player.seekForward()
-                if (player.isPlaying) {
-                    nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
-                }
             }
 
             PlayerEvent.PlayPause -> {
@@ -1183,19 +1059,16 @@ class SharedMediaPlayerHandler(
             }
 
             PlayerEvent.Next -> {
-                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToNext()
             }
 
             PlayerEvent.Previous -> {
-                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToPrevious()
             }
 
             PlayerEvent.SkipToPrevious -> {
-                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToPreviousMediaItem()
             }
@@ -1209,9 +1082,6 @@ class SharedMediaPlayerHandler(
             is PlayerEvent.UpdateProgress -> {
                 resetPositionSmoothing()
                 player.seekTo((player.duration * playerEvent.newProgress / 100).toLong())
-                if (player.isPlaying) {
-                    nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
-                }
             }
 
             PlayerEvent.Shuffle -> {
@@ -1441,14 +1311,12 @@ class SharedMediaPlayerHandler(
                 return@launch
             }
             val item = player.getCurrentMediaTimeLine().firstOrNull { it.rowId == rowId } ?: return@launch
-            scrobbler.onSkipped()
             dislikedSongs.onChosen(item.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO))
             queue.play(rowId)
         }
     }
 
     override fun playMediaItemInMediaSource(index: Int) {
-        scrobbler.onSkipped()
         dislikedSongs.onChosen(
             queueData.value.data.listTracks
                 .getOrNull(index)
@@ -1802,7 +1670,6 @@ class SharedMediaPlayerHandler(
         type: String,
         index: Int?,
     ) {
-        scrobbler.onSkipped()
         val track =
             when (anyTrack) {
                 is Track -> anyTrack
@@ -2101,10 +1968,6 @@ class SharedMediaPlayerHandler(
         clearMacOSSystemNowPlayingInfo()
         systemMedia?.release()
         try {
-            if (discordRPC?.isRpcRunning() == true) {
-                discordRPC?.closeRPC()
-            }
-            discordRPC = null
             // Save state first
             mayBeSaveRecentSong(true)
             mayBeSavePlaybackState()
@@ -2149,8 +2012,6 @@ class SharedMediaPlayerHandler(
             jobWatchtime = null
             getDataOfNowPlayingTrackStateJob?.cancel()
             getDataOfNowPlayingTrackStateJob = null
-            rpcSenderJob?.cancel()
-            rpcSenderJob = null
 
             // Cancel coroutine scope
             coroutineScope.cancel()
@@ -2217,20 +2078,15 @@ class SharedMediaPlayerHandler(
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
-        coroutineScope.launch { scrobbler.onPlayingChanged(isPlaying, player.currentPosition) }
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
             pauseWhenMuted.onPlaying()
             startProgressUpdate()
-            nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {
             stopProgressUpdate()
             mayBeSaveRecentSong()
             saveLongTrackPosition()
             mayBeSavePlaybackState()
-            if (discordRPC?.isRpcRunning() == true) {
-                discordRPC?.closeRPC()
-            }
         }
         updateNextPreviousTrackAvailability()
         updateMacOSPlaybackState(isPlaying)
@@ -2286,10 +2142,6 @@ class SharedMediaPlayerHandler(
                 }
             }
         } else if (mediaItem != null) {
-            // Repeat-one replays the same mediaId without reloading now-playing data, so the RPC
-            // timestamps would otherwise keep the previous play's start/end. Refresh them so Discord's
-            // progress bar restarts with the track.
-            nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
             if (player.repeatMode == PlayerConstants.REPEAT_MODE_ONE) sleepTimer.onTrackChanged()
         }
         syncRecommended()
@@ -2375,26 +2227,6 @@ class SharedMediaPlayerHandler(
         }
     }
 
-    private fun updateDiscordRpc(song: SongEntity) {
-        coroutineScope.launch {
-            // Grab the sequence number as the FIRST statement — before any suspension point — so it
-            // reflects true event order. A monotonic counter (not wall-clock time) so an NTP/manual
-            // clock step backward can't freeze the ordering guard in the sender (Fix A).
-            val seq = rpcEventSeq.incrementAndGet()
-            val snapshot =
-                RpcSnapshot(
-                    song = song,
-                    progressMs = getProgress(),
-                    durationMs = getPlayerDuration(),
-                    speed = dataStoreManager.playbackSpeed.first(),
-                    seq = seq,
-                )
-            // Compare-and-keep-newest: the playbackSpeed.first() suspend above means two calls to
-            // updateDiscordRpc() can interleave and resolve out of order, so a plain `.value = ...`
-            // write could let an older call clobber a newer one. Keep whichever has the higher seq.
-            rpcSnapshotFlow.update { cur -> if (cur == null || seq >= cur.seq) snapshot else cur }
-        }
-    }
 
     override fun onTracksChanged(tracks: GenericTracks) {
         Logger.d(TAG, "onTracksChanged: ${tracks.groups.size}")
@@ -2518,9 +2350,6 @@ class SharedMediaPlayerHandler(
         _controlState.update {
             it.copy(isCrossfading = isCrossfading)
         }
-        // teal.fm's short-track rule allows for a fade only when one really ran.
-        if (isCrossfading) coroutineScope.launch { scrobbler.onCrossfadeStarted() }
-        if (!isCrossfading) coroutineScope.launch { scrobbler.onCrossfadeEnded() }
         // A radio page lands 1–3 s after the transition that asked for it, which with crossfade on is
         // mid-fade, when the adapters refuse to trim. Posted, never run inline: this is called from
         // INSIDE the adapter, and what it asks for has to queue behind what the adapter posts itself.
@@ -2713,11 +2542,6 @@ class SharedMediaPlayerHandler(
                             coroutineScope.launch {
                                 resetPositionSmoothing()
                                 player.seekTo((positionSeconds * 1000).toLong())
-                                // Mirrors the Forward/Backward RPC refresh: a scrub moves the
-                                // position, so Discord's client-side timestamps need refreshing too.
-                                if (controlState.value.isPlaying) {
-                                    nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
-                                }
                             }
                         }
                     },

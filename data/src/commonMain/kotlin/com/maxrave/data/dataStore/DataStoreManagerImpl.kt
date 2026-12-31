@@ -15,6 +15,7 @@
  *
  * Violations will be reported, including DMCA takedown notices to the
  * hosting service or app store.
+ * Modified for AURA Music, 2026-12-31.
  */
 
 package com.maxrave.data.dataStore
@@ -70,6 +71,7 @@ import com.maxrave.common.QUALITY as COMMON_QUALITY
 
 internal class DataStoreManagerImpl(
     private val settingsDataStore: DataStore<Preferences>,
+    private val aura: Boolean = false,
 ) : DataStoreManager {
     override val appVersion: Flow<String> =
         settingsDataStore.data.map { preferences ->
@@ -1189,7 +1191,7 @@ internal class DataStoreManagerImpl(
 
     override val nowPlayingStyle =
         settingsDataStore.data.map { preferences ->
-            preferences[NOW_PLAYING_STYLE] ?: DataStoreManager.NOW_PLAYING_STYLE_SPOTIFY
+            if (aura) DataStoreManager.NOW_PLAYING_STYLE_APPLE_MUSIC else preferences[NOW_PLAYING_STYLE] ?: DataStoreManager.NOW_PLAYING_STYLE_SPOTIFY
         }
 
     override suspend fun setNowPlayingStyle(style: String) {
@@ -1437,7 +1439,7 @@ internal class DataStoreManagerImpl(
 
     override val autoCheckForUpdates =
         settingsDataStore.data.map { preferences ->
-            preferences[AUTO_CHECK_FOR_UPDATES] ?: TRUE
+            if (aura) FALSE else preferences[AUTO_CHECK_FOR_UPDATES] ?: TRUE
         }
 
     override suspend fun setAutoCheckForUpdates(autoCheck: Boolean) {
@@ -1573,7 +1575,7 @@ internal class DataStoreManagerImpl(
 
     override val useAITranslation: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[USE_AI_TRANSLATION] ?: FALSE
+            if (aura) FALSE else preferences[USE_AI_TRANSLATION] ?: FALSE
         }
 
     override suspend fun setUseAITranslation(use: Boolean) {
@@ -1875,7 +1877,8 @@ internal class DataStoreManagerImpl(
     // restarted its DataStore collector at every progress tick.
     private val _enableLiquidGlass =
         settingsDataStore.data.map { preferences ->
-            preferences[LIQUID_GLASS] ?: FALSE
+            if (aura && preferences[stringPreferencesKey("aura_efficiency")] == TRUE) FALSE
+            else preferences[LIQUID_GLASS] ?: if (aura) TRUE else FALSE
         }
 
     override val enableLiquidGlass: Flow<String>
@@ -1962,7 +1965,7 @@ internal class DataStoreManagerImpl(
 
     override val richPresenceEnabled: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[RICH_PRESENCE] ?: FALSE
+            if (aura) FALSE else preferences[RICH_PRESENCE] ?: FALSE
         }
 
     override suspend fun setRichPresenceEnabled(enabled: Boolean) {
@@ -2005,7 +2008,7 @@ internal class DataStoreManagerImpl(
 
     override val lastfmScrobbleEnabled: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[LASTFM_SCROBBLE_ENABLED] ?: TRUE
+            if (aura) FALSE else preferences[LASTFM_SCROBBLE_ENABLED] ?: TRUE
         }
 
     override suspend fun setLastfmScrobbleEnabled(enabled: Boolean) {
@@ -2109,7 +2112,7 @@ internal class DataStoreManagerImpl(
     }
 
     override val librefmScrobbleEnabled: Flow<String> =
-        settingsDataStore.data.map { preferences -> preferences[LIBREFM_SCROBBLE_ENABLED] ?: TRUE }
+        settingsDataStore.data.map { preferences -> if (aura) FALSE else preferences[LIBREFM_SCROBBLE_ENABLED] ?: TRUE }
 
     override suspend fun setLibrefmScrobbleEnabled(enabled: Boolean) {
         withContext(Dispatchers.IO) {
@@ -2141,7 +2144,7 @@ internal class DataStoreManagerImpl(
     }
 
     override val tealScrobbleEnabled: Flow<String> =
-        settingsDataStore.data.map { preferences -> preferences[TEAL_SCROBBLE_ENABLED] ?: TRUE }
+        settingsDataStore.data.map { preferences -> if (aura) FALSE else preferences[TEAL_SCROBBLE_ENABLED] ?: TRUE }
 
     override suspend fun setTealScrobbleEnabled(enabled: Boolean) {
         withContext(Dispatchers.IO) {
@@ -2150,7 +2153,7 @@ internal class DataStoreManagerImpl(
     }
 
     override val tealStatusEnabled: Flow<String> =
-        settingsDataStore.data.map { preferences -> preferences[TEAL_STATUS_ENABLED] ?: FALSE }
+        settingsDataStore.data.map { preferences -> if (aura) FALSE else preferences[TEAL_STATUS_ENABLED] ?: FALSE }
 
     override suspend fun setTealStatusEnabled(enabled: Boolean) {
         withContext(Dispatchers.IO) {
@@ -2160,7 +2163,7 @@ internal class DataStoreManagerImpl(
 
     override val listenBrainzScrobbleEnabled: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[LISTENBRAINZ_SCROBBLE_ENABLED] ?: TRUE
+            if (aura) FALSE else preferences[LISTENBRAINZ_SCROBBLE_ENABLED] ?: TRUE
         }
 
     override suspend fun setListenBrainzScrobbleEnabled(enabled: Boolean) {
@@ -2186,7 +2189,7 @@ internal class DataStoreManagerImpl(
 
     override val blogNotificationEnabled: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[BLOG_NOTIFICATION_ENABLED] ?: TRUE
+            if (aura) FALSE else preferences[BLOG_NOTIFICATION_ENABLED] ?: TRUE
         }
 
     override suspend fun setBlogNotificationEnabled(enabled: Boolean) {

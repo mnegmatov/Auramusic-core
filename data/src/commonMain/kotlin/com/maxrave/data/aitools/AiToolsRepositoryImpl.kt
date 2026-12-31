@@ -15,6 +15,7 @@
  *
  * Violations will be reported, including DMCA takedown notices to the
  * hosting service or app store.
+ * Modified for AURA Music, 2026-12-31.
  */
 
 package com.maxrave.data.aitools
@@ -125,6 +126,7 @@ internal class AiToolsRepositoryImpl(
     autoEq: AutoEqRepository,
     outputChoice: OutputChoice,
     switcher: OutputSwitcher,
+    private val allowAgent: Boolean = true,
 ) : AiToolsRepository {
     // What a change does goes on when the caller is gone.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -143,7 +145,7 @@ internal class AiToolsRepositoryImpl(
 
     private fun Preferences.toSettings() =
         AiToolsSettings(
-            isAgentOn = this[AGENT_ENABLED] == true,
+            isAgentOn = allowAgent && this[AGENT_ENABLED] == true,
             isOutsideOn = this[ENABLED] == true,
             ticked = this[TICKED]?.toTicked() ?: if (ENABLED in this) tickedBefore() else AiToolsSettings.AT_FIRST,
             otherDevices = this[OTHER_DEVICES] == true,
@@ -189,7 +191,7 @@ internal class AiToolsRepositoryImpl(
             // Read in here: of two changes at once, neither may bring back what the other took away.
             val settings = change(stored.toSettings())
             stored[ENABLED] = settings.isOutsideOn
-            stored[AGENT_ENABLED] = settings.isAgentOn
+            if (allowAgent) stored[AGENT_ENABLED] = settings.isAgentOn
             stored[TICKED] = settings.ticked.toStored()
             stored[OTHER_DEVICES] = settings.otherDevices
         }

@@ -15,6 +15,7 @@
  *
  * Violations will be reported, including DMCA takedown notices to the
  * hosting service or app store.
+ * Modified for AURA Music, 2026-12-31.
  */
 
 package com.maxrave.data.di
@@ -106,7 +107,7 @@ val databaseModule =
         }
         // DatastoreManager
         single<DataStoreManager>(createdAtStart = true) {
-            DataStoreManagerImpl(get<DataStore<Preferences>>())
+            DataStoreManagerImpl(get<DataStore<Preferences>>(), get<com.maxrave.common.AppIdentity>().platform.startsWith("iOS "))
         }
 
         // Move YouTube from Singleton to Koin DI

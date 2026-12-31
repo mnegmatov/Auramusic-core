@@ -15,6 +15,7 @@
  *
  * Violations will be reported, including DMCA takedown notices to the
  * hosting service or app store.
+ * Modified for AURA Music, 2026-12-31.
  */
 
 package com.maxrave.data.di
@@ -72,6 +73,6 @@ val listenTogetherModule =
                 session = get(),
                 handler = get(),
                 scope = get<CoroutineScope>(named(Config.SERVICE_SCOPE)),
-            ).also { it.start() }
+            ).also { if (!get<AppIdentity>().platform.startsWith("iOS ")) it.start() }
         }
     }

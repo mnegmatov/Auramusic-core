@@ -15,6 +15,7 @@
  *
  * Violations will be reported, including DMCA takedown notices to the
  * hosting service or app store.
+ * Modified for AURA Music, 2026-12-31.
  */
 
 @file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
@@ -88,6 +89,7 @@ private class IosSystemMediaBridge : SystemMediaBridge {
 
     override fun updateNowPlayingInfo(info: SystemNowPlayingInfo) {
         scope.launch {
+            val previous = this@IosSystemMediaBridge.info[MPMediaItemPropertyArtwork].takeIf { artworkUrl == info.artworkUrl && artworkUrl != null }
             artworkUrl = info.artworkUrl
             this@IosSystemMediaBridge.info = mutableMapOf(
                 MPMediaItemPropertyTitle to info.title,
@@ -99,11 +101,13 @@ private class IosSystemMediaBridge : SystemMediaBridge {
                 MPNowPlayingInfoPropertyPlaybackQueueIndex to info.queueIndex,
                 MPNowPlayingInfoPropertyPlaybackQueueCount to info.queueCount,
             )
+            if (previous != null) this@IosSystemMediaBridge.info[MPMediaItemPropertyArtwork] = previous
             publish(info.elapsedTimeSeconds)
         }
     }
 
     override suspend fun loadAndSetArtwork(url: String) {
+        if (withContext(Dispatchers.Main.immediate) { artworkUrl == url && info.containsKey(MPMediaItemPropertyArtwork) }) return
         val nsUrl = NSURL.URLWithString(url) ?: return
         // With "Downloaded music only" on, the artwork comes from the URL cache or not at all.
         val offline = AppNetwork.current.offlineOnly && !isLocalHost(nsUrl.host.orEmpty())
@@ -120,9 +124,9 @@ private class IosSystemMediaBridge : SystemMediaBridge {
             continuation.invokeOnCancellation { task.cancel() }
             task.resume()
         } ?: return
+        val image = withContext(Dispatchers.Default) { UIImage.imageWithData(data) } ?: return
         withContext(Dispatchers.Main.immediate) {
             if (artworkUrl != url) return@withContext
-            val image = UIImage.imageWithData(data) ?: return@withContext
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(image.size) { image }
             publish(systemElapsed())
         }
@@ -193,6 +197,8 @@ private class IosSystemMediaBridge : SystemMediaBridge {
         scope.launch {
             targets.forEach { (command, target) -> command.removeTarget(target) }
             targets.clear()
+            artworkUrl = null
+            info.clear()
             center.nowPlayingInfo = null
             scope.cancel()
         }

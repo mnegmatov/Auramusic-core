@@ -15,6 +15,7 @@
  *
  * Violations will be reported, including DMCA takedown notices to the
  * hosting service or app store.
+ * Modified for AURA Music, 2026-12-31.
  */
 
 @file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
@@ -231,7 +232,7 @@ class AvPlayerAdapter internal constructor(
                 // Pause for real, so the UI and the next Play agree with what is heard: an app that
                 // takes the session for good (Apple Music) never sends the matching "ended".
                 audioSessionActive = false
-                resumeAfterInterruption = playWhenReady
+                resumeAfterInterruption = resumeAfterInterruption || playWhenReady
                 playWhenReady = false
             } else {
                 val options = (notification?.userInfo?.get(AVAudioSessionInterruptionOptionKey) as? NSNumber)?.unsignedLongValue ?: 0uL
@@ -257,7 +258,7 @@ class AvPlayerAdapter internal constructor(
         scope.launch {
             while (isActive) {
                 tick()
-                delay(TICK_MS)
+                delay(if (!playWhenReady && !lastPlaying && state != PlayerConstants.STATE_BUFFERING) 500L else TICK_MS)
             }
         }
     }
@@ -1240,6 +1241,7 @@ class AvPlayerAdapter internal constructor(
     }
     override fun stop() = mutate {
         abortCrossfade()
+        resumeAfterInterruption = false
         playWhenReady = false; loadJob?.cancel(); generation++; pendingSeekPosition = 0
         currentDeck.stop(); stopVideo(); backend = Backend.NONE
         setLoading(false); setState(PlayerConstants.STATE_IDLE)

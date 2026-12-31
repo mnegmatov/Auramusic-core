@@ -15,6 +15,7 @@
  *
  * Violations will be reported, including DMCA takedown notices to the
  * hosting service or app store.
+ * Modified for AURA Music, 2026-12-31.
  */
 
 package com.maxrave.data.di
@@ -175,7 +176,10 @@ val repositoryModule =
             SongRepositoryImpl(get(), get(), get(), get(), get(), get(), get())
         }
 
-        single<OutputSwitcher> { LanCastManager(get(), get(), get()) }
+        single<OutputSwitcher> {
+            if (get<AppIdentity>().platform.startsWith("iOS ")) SystemRoutesOnly
+            else LanCastManager(get(), get(), get())
+        }
         single<OutputChoice> { OutputChoice(get(), get()) }
         single<StreamRepository>(createdAtStart = true) {
             StreamRepositoryImpl(get(), get())
@@ -216,6 +220,7 @@ val repositoryModule =
                 get<AiPreviewsImpl>(),
                 get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
                 get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
+                allowAgent = !get<AppIdentity>().platform.startsWith("iOS "),
             )
         }
 
@@ -268,3 +273,13 @@ val repositoryModule =
             AgentMemoryRepositoryImpl(get())
         }
     }
+
+// AURA routes audio through AVAudioSession and the system route picker only.
+private object SystemRoutesOnly : OutputSwitcher {
+    override fun startDiscovery() = Unit
+    override fun stopDiscovery() = Unit
+    override suspend fun look() = Unit
+    override suspend fun connectLan(deviceId: String) = false
+    override suspend fun disconnectLan() = Unit
+    override fun switchToLan(deviceId: String, leaveGoogle: (() -> Unit)?) = Unit
+}
